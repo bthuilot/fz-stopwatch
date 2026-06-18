@@ -32,6 +32,8 @@
 typedef enum {
     Input, /**< Mode for user inputting time */
     Running, /**< Mode for the timer is currently ticking */
+    Notify, /**< Mode for when the timer is "going off" */
+    Await, /**< Mode for awaiting user input */
 } Mode;
 
 /**
@@ -44,17 +46,19 @@ typedef enum {
 } InputSelect;
 
 /**
- * Represents the state of the StopWatch app.
+ * Represents the state of the app.
  */
 typedef struct {
     FuriMutex* mutex; /**< mutex for async editing of values */
-    int min; /**< minutes of the timer */
-    int sec; /**< seconds of the timer */
-    Mode mode; /**< The current mode of the StopWatch */
+    int duration_ms; /**< duration of the timer in MS **/
+    Mode mode; /**< The current mode of the App */
+
     InputSelect select; /**< The currently selected item.
                            only valid during input mode */
     NotificationApp* notify;
-} StopWatch;
+} AppState;
+
+
 
 #define MAX_TIMER_VAL 60
 
@@ -69,12 +73,8 @@ typedef struct {
  * @param amt The amount to increase the seconds by.
  *            Negative values allowed
  */
-void stopwatch_increment_seconds(StopWatch* sw, int amt) {
-    int result = (sw->sec + amt) % MAX_TIMER_VAL;
-    if(result < 0) {
-        result = MAX_TIMER_VAL + result;
-    }
-    sw->sec = result;
+void stopwatch_increment_seconds(AppState* state, int amt) {
+    state->duration_ms += amt * 1000;
 }
 
 /**
@@ -88,12 +88,8 @@ void stopwatch_increment_seconds(StopWatch* sw, int amt) {
  * @param amt The amount to increase the seconds by.
  *            Negative values allowed
  */
-void stopwatch_increment_minutes(StopWatch* sw, int amt) {
-    int result = (sw->min + amt) % MAX_TIMER_VAL;
-    if(result < 0) {
-        result = MAX_TIMER_VAL + result;
-    }
-    sw->min = result;
+void stopwatch_increment_minutes(AppState* state, int amt) {
+    state->duration_ms += amt * 60 * 1000;
 }
 
 /**
@@ -106,14 +102,14 @@ void stopwatch_increment_minutes(StopWatch* sw, int amt) {
  */
 static void stopwatch_draw_input_select(
     Canvas* canvas,
-    StopWatch* sw,
+    AppState* state,
     int canvas_height,
     int canvas_width) {
     int midway_height = canvas_height / 2, midway_width = canvas_width / 2;
 
     int select_box_y = midway_height - (FRAME_HEIGHT / 2),
         select_box_x = (midway_width) - (FRAME_WIDTH / 2);
-    switch(sw->select) {
+    switch(state->select) {
     case StartStop:
         select_box_y = (canvas_height / 3) * 2; // bottom third
         break;
@@ -132,23 +128,32 @@ static void stopwatch_draw_input_select(
         canvas, midway_width, (canvas_height / 5) * 4, AlignCenter, AlignCenter, "Start");
 }
 
+static void timer_format_duration(AppState* state, Canvas* canvas, int posX, int posY) {
+    int min = state->duration_ms / (60 * 1000);
+    int sec = (state->duration_ms / 1000) % 60;
+
+    char time[11];
+    snprintf(time, COUNT_OF(time), "%02d:%02d", min, sec);
+    canvas_draw_str_aligned(canvas, posX, posY, AlignCenter, AlignCenter, time);
+}
+                                 
+
 /**
  * Callback for rendering the StopWatch app onto the canvas
  */
 static void stopwatch_draw_callback(Canvas* canvas, void* context) {
-    StopWatch* sw = context;
+    AppState* state = context;
     canvas_clear(canvas);
     canvas_set_font(canvas, FontBigNumbers);
-    /* furi_mutex_acquire(sw->mutex, FuriWaitForever); */
+    /* furi_mutex_acquire(state->mutex, FuriWaitForever); */
 
     int c_width = canvas_width(canvas), c_height = canvas_height(canvas);
 
     int midway_width = c_width / 2, midway_height = c_height / 2;
 
     /* Draw time */
-    char time[9];
-    snprintf(time, COUNT_OF(time), "%02d:%02d", sw->min, sw->sec);
-    canvas_draw_str_aligned(canvas, midway_width, midway_height, AlignCenter, AlignCenter, time);
+    timer_format_duration(state, canvas, midway_width, midway_height);
+
 
     /* Draw Title */
     canvas_set_font(canvas, FontPrimary);
@@ -157,11 +162,14 @@ static void stopwatch_draw_callback(Canvas* canvas, void* context) {
     canvas_set_color(canvas, ColorBlack);
 
     /* Draws based on input mode */
-    switch(sw->mode) {
+    switch(state->mode) {
     case Input:
-        stopwatch_draw_input_select(canvas, sw, c_height, c_width);
+        stopwatch_draw_input_select(canvas, state, c_height, c_width);
     case Running:
         // TODO: something to indicate
+        break;
+    case Notify:
+        // TODO
         break;
     default:
         FURI_LOG_D(APP, "unknown mode to render");
@@ -196,24 +204,32 @@ static void stopwatch_input_callback(InputEvent* input_event, void* context) {
  * the context is a StopWatch. When the timer reached zero,
  * It will send a success vibration notification message
  */
-static void timer_callback(void* context) {
-    StopWatch* sw = context;
-    if(sw->sec <= 0) {
-        if(sw->min <= 0) {
-            notification_message(sw->notify, &sequence_success);
-            return;
-        }
-        sw->min--;
-        sw->sec = 59;
-    } else {
-        sw->sec--;
+static void countdown_timer_callback(void* context) {
+    AppState* state = context;
+    state->duration_ms -= 1;
+    if(state->duration_ms <= 0) {
+        state->mode = Notify;
     }
 }
+
+
+/**
+ * The 'tick' callback for the timer.
+ *
+ * Will decrement the timer value by 1 second, assuming
+ * the context is a StopWatch. When the timer reached zero,
+ * It will send a success vibration notification message
+ */
+static void notify_timer_callback(void* context) {
+    AppState* state = context;
+    notification_message(state->notify, &sequence_success);
+}
+
 
 #define UP_BUTTON_INC_AMT   1 /**< Amount pressing up increases by */
 #define DOWN_BUTTON_INC_AMT -1 /**< Amount pressing down increases by (negative means decrease) */
 
-static bool stopwatch_app_handle_event(StopWatch* stopwatch, FuriTimer* timer, InputEvent event) {
+static bool stopwatch_app_handle_event(AppState* stopwatch, FuriTimer* countdown_timer, FuriTimer* notify_timer, InputEvent event) {
     if(event.key == InputKeyBack && event.type == InputTypeLong) {
         FURI_LOG_D(APP, "quitting...");
         return false;
@@ -252,8 +268,28 @@ static bool stopwatch_app_handle_event(StopWatch* stopwatch, FuriTimer* timer, I
                begin timer and switch modes */
             if(stopwatch->select == StartStop) {
                 stopwatch->mode = Running;
-                furi_timer_start(timer, furi_ms_to_ticks(1000));
+                furi_timer_start(countdown_timer, furi_ms_to_ticks(1));
+                return true;
             }
+            break;
+        default:
+            break;
+        }
+    }
+    if(stopwatch->mode == Notify) {
+        furi_timer_stop(countdown_timer);
+        furi_timer_start(notify_timer, furi_ms_to_ticks(1000));
+        stopwatch->mode = Await;
+        return true;
+    }
+    if(stopwatch->mode == Await) {
+        switch(event.key) {
+        case InputKeyBack:
+            // fallthrough
+        case InputKeyOk:
+            /* Back or Ok buttons cause timer stop */
+            furi_timer_stop(notify_timer);
+            stopwatch->mode = Input;
             break;
         default:
             break;
@@ -267,7 +303,7 @@ static bool stopwatch_app_handle_event(StopWatch* stopwatch, FuriTimer* timer, I
             // fallthrough
         case InputKeyOk:
             /* Back or Ok buttons cause timer stop */
-            furi_timer_stop(timer);
+            furi_timer_stop(countdown_timer);
             stopwatch->mode = Input;
             break;
         default:
@@ -283,19 +319,21 @@ int32_t stopwatch_app(void* p) {
     FURI_LOG_I(APP, "starting stopwatch");
     FuriMessageQueue* queue = furi_message_queue_alloc(8, sizeof(InputEvent));
 
-    StopWatch* stopwatch = malloc(sizeof(StopWatch));
-    stopwatch->min = 0;
-    stopwatch->sec = 0;
-    stopwatch->mode = Input;
-    stopwatch->select = Sec;
-    stopwatch->notify = furi_record_open(RECORD_NOTIFICATION);
+    AppState* state = malloc(sizeof(AppState));
+    state->duration_ms = 0;
+    state->mode = Input;
+    state->select = Sec;
+    state->notify = furi_record_open(RECORD_NOTIFICATION);
     FURI_LOG_D(APP, "constructed state");
 
     InputEvent event;
-    FuriTimer* timer = furi_timer_alloc(timer_callback, FuriTimerTypePeriodic, stopwatch);
+    FuriTimer* countdown_timer =
+        furi_timer_alloc(countdown_timer_callback, FuriTimerTypePeriodic, state);
+    FuriTimer* notify_timer = furi_timer_alloc(notify_timer_callback, FuriTimerTypePeriodic, state);
+    
 
     ViewPort* view_port = view_port_alloc();
-    view_port_draw_callback_set(view_port, stopwatch_draw_callback, stopwatch);
+    view_port_draw_callback_set(view_port, stopwatch_draw_callback, state);
     view_port_input_callback_set(view_port, stopwatch_input_callback, queue);
     view_port_set_orientation(view_port, ViewPortOrientationHorizontal);
 
@@ -307,7 +345,7 @@ int32_t stopwatch_app(void* p) {
     for(bool processing = true; processing;) {
         FuriStatus event_status = furi_message_queue_get(queue, &event, 200);
         if(event_status == FuriStatusOk) {
-            processing = stopwatch_app_handle_event(stopwatch, timer, event);
+            processing = stopwatch_app_handle_event(state, countdown_timer, notify_timer, event);
         } else {
             FURI_LOG_D(APP, "event timeout");
         }
@@ -317,7 +355,8 @@ int32_t stopwatch_app(void* p) {
     FURI_LOG_I(APP, "shutting down");
     view_port_enabled_set(view_port, false);
     gui_remove_view_port(gui, view_port);
-    furi_timer_free(timer);
+    furi_timer_free(countdown_timer);
+    furi_timer_free(notify_timer);
     view_port_free(view_port);
     furi_record_close(RECORD_GUI);
 
